@@ -68,16 +68,24 @@ function providerChain() {
       model: process.env.GEMINI_MODEL || 'gemini-2.0-flash'
     });
   }
-  // Free, keyless OpenAI-compatible endpoint used when no API key is configured.
+  // Free OpenAI-compatible endpoint. Works without a key (rate-limited per
+  // network); a free POLLINATIONS_API_KEY from enter.pollinations.ai removes
+  // the limit. Kept last so configured providers are always preferred.
   chain.push({
     id: 'pollinations',
     kind: 'openai-compatible',
     url: 'https://text.pollinations.ai/openai',
-    apiKey: null,
-    model: process.env.POLLINATIONS_MODEL || 'openai',
+    apiKey: process.env.POLLINATIONS_API_KEY || null,
+    model: process.env.POLLINATIONS_MODEL || 'openai-fast',
     jsonMode: false
   });
   return chain;
+}
+
+function parseRetryAfter(text) {
+  const match = /Retry after (\d+)\s*s/i.exec(String(text || ''));
+  return match ? Number(match[1]) : null;
+}
 }
 
 async function callOpenAICompatible(provider, text, contentType) {
@@ -102,7 +110,19 @@ async function callOpenAICompatible(provider, text, contentType) {
     signal: AbortSignal.timeout(25000)
   });
   if (!response.ok) {
-    throw new Error(`${provider.id} responded with HTTP ${response.status}`);
+    let detail = '';
+    try {
+      detail = (await response.text()).replace(/\s+/g, ' ').slice(0, 200);
+    } catch {
+      /* body not readable */
+    }
+    const headerRetry = Number(response.headers.get('retry-after'));
+    const retryAfter = Number.isFinite(headerRetry) && headerRetry > 0 ? headerRetry : parseRetryAfter(detail);
+    const error = new Error(`${provider.id} responded with HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
+    error.status = response.status;
+    error.retryAfter = retryAfter;
+    error.transient = [402, 408, 429, 500, 502, 503, 504].includes(response.status);
+    throw error;
   }
   const data = await response.json();
   const content = data?.choices?.[0]?.message?.content;
@@ -237,6 +257,8 @@ export function providerSummary() {
   };
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 /**
  * Analyze suspicious content. Tries configured AI providers first and always
  * degrades to the deterministic rule engine with an explicit `engine` marker.
@@ -248,28 +270,43 @@ export async function analyzeContent(inputText, requestedType = 'auto') {
   const errors = [];
 
   for (const provider of providerChain()) {
-    try {
-      const raw = provider.kind === 'gemini'
-        ? await callGemini(provider, text, contentType)
-        : await callOpenAICompatible(provider, text, contentType);
-      const parsed = extractJsonObject(raw);
-      if (!parsed) {
-        errors.push(`${provider.id}: response was not valid JSON`);
-        continue;
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        const raw = provider.kind === 'gemini'
+          ? await callGemini(provider, text, contentType)
+          : await callOpenAICompatible(provider, text, contentType);
+        const parsed = extractJsonObject(raw);
+        if (!parsed) {
+          errors.push(`${provider.id}: response was not valid JSON`);
+          console.warn(`[analyzer] ${provider.id} returned no valid JSON`);
+          break;
+        }
+        const normalized = normalizeAiResult(parsed, heuristic);
+        if (!normalized) {
+          errors.push(`${provider.id}: response was missing a risk assessment`);
+          console.warn(`[analyzer] ${provider.id} returned an incomplete assessment`);
+          break;
+        }
+        return {
+          ...normalized,
+          contentType,
+          provider: provider.id,
+          model: provider.model
+        };
+      } catch (error) {
+        // One bounded retry for transient provider limits (e.g. free-tier
+        // rate limits that reset within a few seconds).
+        const retryWaitOk = error.retryAfter == null || error.retryAfter <= 10;
+        if (error.transient && attempt === 1 && retryWaitOk) {
+          const delayMs = error.retryAfter != null ? error.retryAfter * 1000 + 300 : 1200;
+          console.warn(`[analyzer] ${provider.id} attempt 1 failed (${error.message}); retrying in ${Math.round(delayMs / 1000)}s`);
+          await sleep(delayMs);
+          continue;
+        }
+        errors.push(`${provider.id}: ${error.message}`);
+        console.warn(`[analyzer] ${provider.id} failed: ${error.message}`);
+        break;
       }
-      const normalized = normalizeAiResult(parsed, heuristic);
-      if (!normalized) {
-        errors.push(`${provider.id}: response was missing a risk assessment`);
-        continue;
-      }
-      return {
-        ...normalized,
-        contentType,
-        provider: provider.id,
-        model: provider.model
-      };
-    } catch (error) {
-      errors.push(`${provider.id}: ${error.message}`);
     }
   }
 
