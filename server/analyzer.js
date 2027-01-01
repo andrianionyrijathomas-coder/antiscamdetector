@@ -86,7 +86,6 @@ function parseRetryAfter(text) {
   const match = /Retry after (\d+)\s*s/i.exec(String(text || ''));
   return match ? Number(match[1]) : null;
 }
-}
 
 async function callOpenAICompatible(provider, text, contentType) {
   const body = {
